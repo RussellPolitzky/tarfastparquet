@@ -1,0 +1,262 @@
+---
+title: "Getting Started with tarfastparquet"
+vignette: >
+  %\VignetteIndexEntry{Getting Started with tarfastparquet}
+  %\VignetteEngine{quarto::html}
+  %\VignetteEncoding{UTF-8}
+format: 
+  html:
+    toc: true
+    code-fold: false
+    theme: cosmo
+---
+
+```{r}
+#| include: false
+#| eval: false
+library(tarfastparquet)
+```
+
+## Overview
+
+`tarfastparquet` provides four functions that make large data pipelines in `{targets}` faster:
+ 
+| Function | Purpose |
+|----------|---------|
+| `tar_pq_dt()` | Target factory — stores data as parquet (fast write via polars, read via DuckDB) |
+| `tar_parquet_query()` | Target factory — queries an upstream parquet target with SQL, **without loading it into RAM** |
+| `tar_format_pq_dt()` | Storage format — use with `tar_target(..., format = tar_format_pq_dt())` |
+| `parquet_query()` | Query a stored parquet file with SQL via DuckDB (for interactive use or inside commands) |
+
+## Installation
+
+```r
+# Install dependencies
+install.packages(c("targets", "duckdb", "DBI", "data.table"))
+
+# polars from r-multiverse
+install.packages("polars", repos = "https://community.r-multiverse.org")
+
+# Install tarfastparquet (from local source)
+install.packages("path/to/tarfastparquet", repos = NULL, type = "source")
+```
+
+## Minimal Example
+
+Create a `_targets.R` file:
+
+```r
+library(targets)
+library(tarfastparquet)
+
+list(
+  tar_pq_dt(
+    name = sales,
+    command = data.table::data.table(
+      id     = 1:1e6,
+      amount = round(rexp(1e6, 0.01), 2),
+      region = sample(c("North", "South", "East", "West"), 1e6, replace = TRUE)
+    )
+  )
+)
+```
+
+Run it:
+
+```r
+tar_make()
+```
+
+Read the result back (returns a `data.table`):
+
+```r
+tar_read(sales)
+#>          id amount region
+#>       <int>  <num> <char>
+#> 1:        1  46.23  North
+#> 2:        2 133.87   East
+#> ...
+```
+
+## Querying Without Loading
+
+The real value is querying the stored parquet without materializing the full dataset. Use `parquet_query()` with SQL — just pass the bare target name:
+
+```r
+# Summarise by region — only 4 rows enter RAM
+parquet_query(
+  sales,
+  "SELECT region, SUM(amount) AS total, COUNT(*) AS n
+   FROM sales
+   GROUP BY region
+   ORDER BY total DESC"
+)
+#>   region    total      n
+#> 1  South 25234567 250123
+#> 2  North 24987654 249876
+#> ...
+```
+
+```r
+# Top 10 highest transactions
+parquet_query(
+  sales,
+  "SELECT * FROM sales ORDER BY amount DESC LIMIT 10"
+)
+```
+
+```r
+# Filtered subset
+parquet_query(
+  sales,
+  "SELECT * FROM sales WHERE amount > 500 AND region = 'North'"
+)
+```
+
+The table name in your SQL matches the target name. `parquet_query()` resolves the parquet file path automatically via `targets::tar_path_target()` and creates a DuckDB view with the target name. Results are returned as `data.table` by default — pass `as_dt = FALSE` for a plain `data.frame`.
+
+## Using tar_format_pq_dt() Directly
+
+If you prefer `tar_target()` over the factory wrapper:
+
+```r
+library(targets)
+library(tarfastparquet)
+
+list(
+  tar_target(
+    name = my_data,
+    command = compute_something(),
+    format = tar_format_pq_dt()
+  )
+)
+```
+
+This is equivalent to using `tar_pq_dt()` — same write/read behaviour.
+
+## Dynamic Branching
+
+`tar_pq_dt()` works with `pattern = map(...)` for dynamic branching. Each branch gets its own parquet file:
+
+```r
+library(targets)
+library(tarfastparquet)
+
+list(
+  # Vector of file paths or batch IDs to branch over
+  tar_target(files, list.files("data/", full.names = TRUE)),
+
+  # One branch per file — each written as parquet via polars
+  tar_pq_dt(
+    name = loaded,
+    command = data.table::fread(files),
+    pattern = map(files),
+    iteration = "vector"
+  ),
+
+  # Downstream target sees all branches combined
+  tar_target(
+    name = row_count,
+    command = nrow(loaded)
+  )
+)
+```
+
+Read individual branches:
+
+```r
+tar_read(loaded, branches = 1)   # first file only
+tar_read(loaded)                  # all files combined
+```
+
+## Querying Inside a Pipeline — `tar_parquet_query()`
+
+When a downstream target queries an upstream parquet target, you face a problem:
+targets detects the upstream as a dependency and **loads the entire dataset into RAM**
+before running your command — even if you only need a small aggregation.
+
+`tar_parquet_query()` solves this. It creates a target that:
+
+1. **Tracks the dependency** — if the upstream parquet changes, this target reruns
+2. **Never loads the upstream into RAM** — uses `retrieval = "none"` internally
+3. **Queries via DuckDB** — only the SQL result set enters memory
+
+```r
+library(targets)
+library(tarfastparquet)
+
+list(
+  # Upstream: 50M rows stored as parquet (~3s write)
+  tar_pq_dt(
+    name = events,
+    command = load_big_event_data()
+  ),
+
+  # Downstream: only the aggregation result enters RAM
+  tar_parquet_query(
+    name = daily_counts,
+    source = events,
+    query = "SELECT DATE_TRUNC('day', event_time) AS day, COUNT(*) AS n
+             FROM events
+             GROUP BY day
+             ORDER BY day"
+  ),
+
+  # Another query — filtered subset
+  tar_parquet_query(
+    name = high_value_events,
+    source = events,
+    query = "SELECT * FROM events WHERE amount > 1000 ORDER BY amount DESC"
+  ),
+
+  # Aggregation for a report
+  tar_parquet_query(
+    name = region_summary,
+    source = events,
+    query = "SELECT region, COUNT(*) AS n, AVG(amount) AS avg_amount
+             FROM events
+             GROUP BY region
+             ORDER BY n DESC"
+  )
+)
+```
+
+### Why this works without loading the upstream data
+
+By default, when targets sees `events` referenced in a downstream command, it:
+
+1. Detects the dependency (good — ensures rerun on change)
+2. Loads the full `events` data.table into RAM (bad — wastes memory)
+
+`tar_parquet_query()` uses `retrieval = "none"` which tells targets:
+*"I know this target depends on `events`, but don't load it for me — I'll access it myself."*
+
+The query then runs via `parquet_query()`, which opens the parquet file directly
+with DuckDB's `read_parquet()`. DuckDB reads only the row groups and columns
+needed by the SQL query. A `GROUP BY` aggregation on 50M rows returns 26 rows
+in ~0.2 seconds using negligible RAM.
+
+### When to use `tar_parquet_query()` vs `parquet_query()`
+
+| Situation | Use |
+|-----------|-----|
+| Define a pipeline target that queries upstream data | `tar_parquet_query()` |
+| Interactive exploration in your R console | `parquet_query()` |
+| Inside a `tar_target()` command (you manage `retrieval` yourself) | `parquet_query()` with `retrieval = "none"` on the target |
+
+## What Your Pipeline Looks Like
+
+```{mermaid}
+flowchart LR
+    A["tar_pq_dt()<br>writes parquet"] --> B[".parquet in<br>_targets/objects/"]
+    B --> C["tar_read()<br>full data.table"]
+    B --> D["tar_parquet_query()<br>SQL → small result<br>(no RAM load)"]
+    B --> E["Another tar_pq_dt()<br>branch"]
+```
+
+## Tips
+
+- **Use `tar_parquet_query()`** for downstream targets that query large upstream data — it handles dependency tracking and memory safety for you.
+- **Return data.frames or data.tables** from your `tar_pq_dt()` commands. Polars converts them on the fly.
+- **Don't call `tar_read()` inside target commands** for large upstream targets — use `tar_parquet_query()` or `parquet_query()` with `retrieval = "none"` instead.
+- **Use `parquet_query()` interactively** at the console to explore stored targets without modifying your pipeline.

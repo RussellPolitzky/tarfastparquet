@@ -1,0 +1,20 @@
+# R package build artifacts
+*.Rcheck/
+*.tar.gz
+*.Rproj.user
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+
+# Quarto render artifacts
+*_files/
+*.html
+.quarto/
+
+# targets store
+_targets/
+
+# OS files
+.DS_Store
+Thumbs.db

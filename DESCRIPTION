@@ -1,0 +1,23 @@
+Package: tarfastparquet
+Title: Fast Parquet Storage for Targets Pipelines via Polars and DuckDB
+Version: 0.1.0
+Authors@R: person("Russell", role = c("aut", "cre"), email = "russell.politzky@gmail.com")
+Description: A targets format that writes data frames as parquet files
+    using polars (fast Rust engine) and reads them back via DuckDB.
+    Downstream targets can query parquet files with SQL without loading
+    the full dataset into memory.
+License: MIT + file LICENSE
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+RoxygenNote: 7.3.2
+Imports:
+    data.table,
+    DBI,
+    duckdb,
+    polars,
+    targets
+Suggests:
+    testthat (>= 3.0.0),
+    withr
+Config/testthat/edition: 3
+VignetteBuilder: quarto
